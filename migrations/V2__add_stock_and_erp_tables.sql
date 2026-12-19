@@ -1,14 +1,10 @@
--- a2_schema.sql
--- Migração 002: cria as 10 tabelas novas do e-commerce/ERP.
--- Pré-requisito: as 7 tabelas base já existem (categories, products, customers,
--- customer_addresses, orders, order_items, payments) e products tem a coluna stock.
--- Roda tudo numa transação: se qualquer comando falhar, nada é criado.
--- Não rode duas vezes: na segunda, as tabelas já existem e o script aborta.
-
-BEGIN;
+-- V2: adds stock to products and creates the 10 tables for ERP users and permissions,
+-- customer login, stock movements, product images, order status history and audit log.
+-- Prerequisite: the 7 base tables created in V1.
+-- Flyway runs this migration once, inside a transaction.
 
 alter table products
-    add column if not exists stock integer not null default 0;
+    add column if not exists stock integer not null default 0 check (stock >= 0);
 
 -- ========== ERP: funcionários e permissões (RBAC) ==========
 CREATE TABLE staff_users (
@@ -64,10 +60,6 @@ CREATE TABLE stock_movements (
 );
 CREATE INDEX idx_stock_movements_product ON stock_movements(product_id);
 
--- Movimento inicial para o estoque que já existe
-INSERT INTO stock_movements (product_id, quantity, reason)
-SELECT id, stock, 'initial' FROM products WHERE stock > 0;
-
 -- ========== Imagens (caminho no blob storage) ==========
 CREATE TABLE product_images (
   id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -98,5 +90,3 @@ CREATE TABLE audit_log (
   details       jsonb,
   created_at    timestamp NOT NULL DEFAULT now()
 );
-
-COMMIT;
