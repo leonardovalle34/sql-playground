@@ -1,4 +1,4 @@
--- Schema do e-commerce (ordem respeita as FKs)
+-- e-commerce schema (ordem respeita as FKs)
 
 CREATE TABLE customers (
     id          BIGSERIAL PRIMARY KEY,
