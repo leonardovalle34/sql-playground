@@ -27,9 +27,10 @@ A random password is easy to generate:
 openssl rand -hex 24
 ```
 
-2. Start the services (PostgreSQL, Flyway, Redis); Flyway applies the migrations automatically:
+2. Start the services (PostgreSQL, Flyway, Redis, blob storage); Flyway applies the migrations automatically:
 
 ```bash
+mkdir -p images/products   # create it first, otherwise Docker creates it owned by root
 docker compose up -d
 ```
 
@@ -97,10 +98,11 @@ Flyway applies the files in `migrations/` in version order, each one inside a tr
 | `V1__initial_schema.sql` | Base store tables: customers, addresses, categories, products, orders, order items, payments |
 | `V2__add_stock_and_erp_tables.sql` | Adds `products.stock`, plus staff/RBAC tables, customer credentials, stock movements, product images, order status history, and the audit log |
 | `V3__seed_data.sql` | Deterministic sample data: 100 customers, 8 products, 200 orders with items and payments, and initial stock movements |
+| `V4__seed_product_images.sql` | Links each product to its image file in the blob storage (`product_images`) |
 
 Rules of thumb:
 
-- **Never edit a migration that has already been applied.** Flyway stores a checksum and will refuse to run. Add a new version (`V4`, `V5`, ...) instead.
+- **Never edit a migration that has already been applied.** Flyway stores a checksum and will refuse to run. Add a new version (`V5`, `V6`, ...) instead.
 - The seed uses a fixed random seed, so every rebuild produces the same data.
 
 ## Data architecture
@@ -113,7 +115,7 @@ PostgreSQL is the source of truth. The other stores are planned, one per step:
 | Shopping cart and sessions | Redis (implemented) | BASE (key-value with TTL) |
 | Product reviews and likes | MongoDB | BASE (documents) |
 | Product clicks and views | Cassandra | BASE (wide-column) |
-| Product images | Blob storage (fake-gcs-server locally) | Object store |
+| Product images | Blob storage, fake-gcs-server locally (implemented) | Object store |
 
 Services outside PostgreSQL keep `customer_id` and `product_id` as plain references, so the API must validate them.
 
@@ -144,12 +146,28 @@ HGETALL cart:1
 
 The cart disappears on its own after the TTL, and one item can change without rewriting the whole cart.
 
+### Blob storage
+
+Images are files, so they live in an object store instead of the database. Locally, [fake-gcs-server](https://github.com/fsouza/fake-gcs-server) simulates Google Cloud Storage.
+
+- The `images/` folder is mounted at `/data` in the `storage` container. Each folder inside it is a **bucket** and each file is an **object**: `images/products/smartphone-x.jpg` is the object `smartphone-x.jpg` in the bucket `products`.
+- PostgreSQL keeps only the object name (`product_images.object_path`). The API builds the full URL, so moving to a real bucket later does not change the data.
+- The storage loads the folder when it starts. After adding files, run `docker compose restart storage`.
+
+URL pattern (local), for example:
+
+```text
+http://localhost:4443/storage/v1/b/products/o/smartphone-x.jpg?alt=media
+```
+
+The images are AI-generated illustrations of fictional products, with no real brands.
+
 ## Roadmap
 
 - [x] **1. PostgreSQL schema:** 17 tables, Flyway migrations, reproducible seed
 - [ ] **2. ACID in practice:** last-unit race condition, atomic order placement, rollback on failure
 - [ ] **3. Indexes:** load test with many orders, `EXPLAIN ANALYZE` before and after
-- [ ] **4. Images:** blob storage, with `product_images` pointing to real files
+- [x] **4. Images:** blob storage, with `product_images` pointing to real files
 - [x] **5. Redis:** cart with expiration and persistence (session keys are defined, the API will use them)
 - [ ] **6. MongoDB:** reviews and likes
 - [ ] **7. Cassandra:** product clicks
@@ -166,8 +184,11 @@ The cart disappears on its own after the TTL, and one item can change without re
 ├── docker-compose.yml
 ├── LICENSE
 ├── README.md
+├── images/
+│   └── products/        # product images served by the blob storage
 └── migrations/
     ├── V1__initial_schema.sql
     ├── V2__add_stock_and_erp_tables.sql
-    └── V3__seed_data.sql
+    ├── V3__seed_data.sql
+    └── V4__seed_product_images.sql
 ```
