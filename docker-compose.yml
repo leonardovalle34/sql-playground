@@ -20,7 +20,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
-
   flyway:
     image: flyway/flyway:11
     container_name: flyway-migrator
@@ -30,9 +29,25 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment: 
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""] 
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   postgres_data:
+  redisdata:
 
 
 
