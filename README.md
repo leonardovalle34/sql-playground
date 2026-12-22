@@ -19,6 +19,9 @@ POSTGRES_DB=ecommerce
 POSTGRES_USER=your_user
 POSTGRES_PASSWORD=<your_password>
 REDIS_PASSWORD=<your_password>
+MONGO_USER=your_user
+MONGO_PASSWORD=<your_password>
+MONGO_DB=ecommerce_reviews
 ```
 
 A random password is easy to generate:
@@ -27,7 +30,7 @@ A random password is easy to generate:
 openssl rand -hex 24
 ```
 
-2. Start the services (PostgreSQL, Flyway, Redis, blob storage); Flyway applies the migrations automatically:
+2. Start the services (PostgreSQL, Flyway, Redis, blob storage, MongoDB); Flyway applies the migrations automatically:
 
 ```bash
 mkdir -p images/products   # create it first, otherwise Docker creates it owned by root
@@ -54,6 +57,12 @@ Redis listens on `127.0.0.1:6379` (local machine only) and requires your `REDIS_
 docker compose exec redis sh -c 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning'
 ```
 
+MongoDB listens on `127.0.0.1:27017` (local machine only):
+
+```bash
+docker compose exec mongo sh -c 'mongosh -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin "$MONGO_INITDB_DATABASE"'
+```
+
 > **Security:** `.env` is git-ignored and must never be committed. Only `.env.example` (with placeholder values) belongs in the repository.
 
 ### Useful commands
@@ -64,11 +73,27 @@ Check the migration logs:
 docker logs flyway-migrator
 ```
 
-Reset the database and re-run all migrations from scratch (**this deletes all data**):
+Stop everything and keep the data (the data lives in Docker volumes):
+
+```bash
+docker compose stop      # or: docker compose down
+docker compose up -d     # start again
+```
+
+Reset everything and re-run all migrations and seeds from scratch (**`-v` deletes the PostgreSQL, Redis and MongoDB data**):
 
 ```bash
 docker compose down -v
 docker compose up -d
+```
+
+Reset only MongoDB (its init scripts run only when its volume is empty):
+
+```bash
+docker compose rm -sf mongo
+docker volume ls | grep mongodata
+docker volume rm <volume_name>
+docker compose up -d mongo
 ```
 
 ## Database schema
@@ -113,11 +138,11 @@ PostgreSQL is the source of truth. The other stores are planned, one per step:
 |------|-------|-------|
 | Catalog, customers, orders, payments, stock, staff and permissions | PostgreSQL | ACID |
 | Shopping cart and sessions | Redis (implemented) | BASE (key-value with TTL) |
-| Product reviews and likes | MongoDB | BASE (documents) |
+| Product reviews, likes and summary counters | MongoDB (implemented) | BASE (documents) |
 | Product clicks and views | Cassandra | BASE (wide-column) |
 | Product images | Blob storage, fake-gcs-server locally (implemented) | Object store |
 
-Services outside PostgreSQL keep `customer_id` and `product_id` as plain references, so the API must validate them.
+Services outside PostgreSQL keep `product_id` (and, later, `customer_id`) as plain references, so the API must validate them.
 
 ### Redis
 
@@ -162,6 +187,38 @@ http://localhost:4443/storage/v1/b/products/o/smartphone-x.jpg?alt=media
 
 The images are AI-generated illustrations of fictional products, with no real brands.
 
+### MongoDB
+
+Reviews and likes are open: any visitor can rate and like a product, with no login. A visitor is identified by a `visitor_id`, a random UUID that the API generates and keeps in a cookie. Clearing the cookie creates a new visitor, which is an accepted limit of anonymous interaction. No personal data (name, IP) is stored.
+
+The `mongo-init/` scripts create the collections, validation rules and indexes (`01-init.js`) and load fictitious data (`02-seed.js`). They run only on the first start, with an empty volume.
+
+| Collection | Content | Rule |
+|------------|---------|------|
+| `product_reviews` | `product_id`, `visitor_id`, `rating` (1 to 5), `comment`, `created_at` | one review per visitor per product (unique index) |
+| `product_likes` | `product_id`, `visitor_id`, `created_at` | one like per visitor per product (unique index) |
+| `product_stats` | one summary per product: `likes_count`, `reviews_count`, `rating_sum` (the `_id` is the PostgreSQL product id) | counters updated with `$inc` |
+
+Design notes:
+
+- Likes live in their own collection, so a popular product never produces a huge document.
+- The average rating is `rating_sum / reviews_count`, calculated when read. Counters in `product_stats` avoid scanning reviews on every page view.
+- The API should insert the like first and only increment `likes_count` if the insert succeeded. The unique index makes a repeated like fail, so it is never counted twice (idempotency).
+- The seed has 232 reviews and 1,506 likes for products 1 to 8, and the counters match the documents.
+- MongoDB does not check that `product_id` exists in PostgreSQL. The API validates it, and it joins product data (PostgreSQL) with reviews (MongoDB) when it builds a product page.
+
+Quick check, inside `mongosh`:
+
+```js
+db.product_stats.aggregate([
+  { $project: { likes_count: 1, reviews_count: 1,
+                avg_rating: { $round: [{ $divide: ["$rating_sum", "$reviews_count"] }, 2] } } },
+  { $sort: { _id: 1 } }
+])
+```
+
+A repeated like fails with `E11000 duplicate key`, and a rating outside 1 to 5 fails with `Document failed validation`.
+
 ## Roadmap
 
 - [x] **1. PostgreSQL schema:** 17 tables, Flyway migrations, reproducible seed
@@ -169,7 +226,7 @@ The images are AI-generated illustrations of fictional products, with no real br
 - [ ] **3. Indexes:** load test with many orders, `EXPLAIN ANALYZE` before and after
 - [x] **4. Images:** blob storage, with `product_images` pointing to real files
 - [x] **5. Redis:** cart with expiration and persistence (session keys are defined, the API will use them)
-- [ ] **6. MongoDB:** reviews and likes
+- [x] **6. MongoDB:** anonymous reviews and likes, with summary counters
 - [ ] **7. Cassandra:** product clicks
 - [ ] **8. Integration:** one flow from product view to payment, with trade-offs documented
 - [ ] **9. API, two front ends (ERP and storefront), and deployment**
@@ -186,6 +243,9 @@ The images are AI-generated illustrations of fictional products, with no real br
 ├── README.md
 ├── images/
 │   └── products/        # product images served by the blob storage
+├── mongo-init/
+│   ├── 01-init.js       # collections, validation and indexes
+│   └── 02-seed.js       # fictitious reviews, likes and counters
 └── migrations/
     ├── V1__initial_schema.sql
     ├── V2__add_stock_and_erp_tables.sql
