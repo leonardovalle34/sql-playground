@@ -73,11 +73,40 @@ services:
       timeout: 5s
       retries: 10
       start_period: 20s
+  cassandra:
+    image: cassandra:5
+    container_name: cassandra-playground
+    restart: unless-stopped
+    environment:
+      CASSANDRA_CLUSTER_NAME: playground
+      MAX_HEAP_SIZE: 1G
+      HEAP_NEWSIZE: 256M
+    ports:
+      - "127.0.0.1:9042:9042"
+    volumes:
+      - cassandradata:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+  cassandra-init:
+    image: cassandra:5
+    container_name: cassandra-init
+    depends_on:
+      cassandra:
+        condition: service_healthy
+    volumes:
+      - ./cassandra-init:/init:ro
+    entrypoint: ["bash", "/init/init.sh"]
+
 
 volumes:
   postgres_data:
   redisdata:
   mongodata:
+  cassandradata:
   
 
 
