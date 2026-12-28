@@ -139,11 +139,74 @@ Flyway applies the files in `migrations/` in version order, each one inside a tr
 | `V2__add_stock_and_erp_tables.sql` | Adds `products.stock`, plus staff/RBAC tables, customer credentials, stock movements, product images, order status history, and the audit log |
 | `V3__seed_data.sql` | Deterministic sample data: 100 customers, 8 products, 200 orders with items and payments, and initial stock movements |
 | `V4__seed_product_images.sql` | Links each product to its image file in the blob storage (`product_images`) |
+| `V5__place_order.sql` | `place_order()`: the atomic purchase |
+| `V6__order_and_stock_functions.sql` | Order and stock functions (`confirm_payment`, `advance_order`, `cancel_order`, `add_product`, `restock`), helpers, and the triggers |
+| `V7__seed_rbac.sql` | ERP roles and permissions |
 
 Rules of thumb:
 
-- **Never edit a migration that has already been applied.** Flyway stores a checksum and will refuse to run. Add a new version (`V5`, `V6`, ...) instead.
+- **Never edit a migration that has already been applied.** Flyway stores a checksum and will refuse to run. Add a new version (`V8`, `V9`, ...) instead.
 - The seed uses a fixed random seed, so every rebuild produces the same data.
+
+## Business logic
+
+The order and stock rules live in PostgreSQL, as functions, so that no path (API, SQL client or script) can break them. Each function is all-or-nothing: any error undoes everything it did. Authorization is the API's job: it checks the permission code of the staff user (see the roles below) before calling a function, and the functions only receive the staff user id to record who acted.
+
+Order life cycle:
+
+```text
+place_order()      -> pending      stock reserved, payment pending
+confirm_payment()  -> paid         simulates the payment gateway
+advance_order()    -> shipped -> delivered
+cancel_order()     -> cancelled    from pending or paid; gives the reserved stock back
+```
+
+| Function | Used by | What it does |
+|----------|---------|--------------|
+| `place_order(customer_id, items, payment_method)` | storefront | Creates the order, its items and a pending payment, takes the stock and records the `sale` movements. Returns the order id. `items` is a JSON array |
+| `confirm_payment(order_id)` | payment gateway (simulated) | Marks the payment and the order as `paid` |
+| `advance_order(order_id, staff_user_id)` | ERP | Moves the order from `paid` to `shipped`, and from `shipped` to `delivered` |
+| `cancel_order(order_id, staff_user_id)` | storefront or ERP | Cancels a `pending` or `paid` order, gives the stock back and marks the payment as `failed` or `refunded` |
+| `add_product(category_id, name, price, initial_stock, staff_user_id)` | ERP | Creates a product, with an `initial` stock movement when there is a starting stock |
+| `restock(product_id, quantity, staff_user_id)` | ERP | Adds stock and records a `restock` movement. Returns the new stock |
+
+Example:
+
+```sql
+SELECT place_order(1, '[{"product_id": 1, "quantity": 2}, {"product_id": 5, "quantity": 1}]'::jsonb, 'pix');
+```
+
+Design notes:
+
+- Stock is taken with a conditional `UPDATE ... WHERE stock >= quantity`. It locks the product row, so a second buyer waits and then checks the stock again: the last unit is never sold twice.
+- Products are processed in id order, so concurrent orders lock them in the same order (no deadlocks).
+- Paying, shipping and cancelling lock the order row (`SELECT ... FOR UPDATE`), so paying and cancelling the same order at the same time cannot mix.
+- Stock is reserved when the order is placed and given back on cancellation. `products.stock` always equals the sum of `stock_movements`.
+- `cancel_order` gives back exactly what the `sale` movements took. The sample orders from the seed predate `place_order` and have no sale movements, so cancelling them returns nothing.
+- They are functions, not procedures, on purpose: a function cannot commit by itself, so a failure always undoes the whole operation.
+
+Triggers (only what must always happen, through any path):
+
+- `order_status_history_trg` records every status change in `order_status_history`, with the staff user when there is one. The functions pass the user through a setting that lasts only until the end of the transaction (`app.staff_user_id`).
+- `protect_closed_orders_trg` blocks any change to a `delivered` or `cancelled` order, even with a direct `UPDATE`.
+
+ERP roles (RBAC), created by `V7`. Staff users are created by the API, with a hashed password:
+
+| Role | Permissions |
+|------|-------------|
+| `admin` | all 11 |
+| `stock_manager` | `product.create`, `product.update`, `stock.view`, `stock.restock` |
+| `sales` | `order.view`, `order.advance`, `order.cancel`, `payment.confirm`, `customer.view`, `stock.view` |
+| `support` | `order.view`, `order.cancel`, `customer.view` |
+
+Check that the stock matches its history (it must return no rows):
+
+```sql
+SELECT p.id, p.stock, coalesce(sum(m.quantity), 0) AS from_history
+FROM products p LEFT JOIN stock_movements m ON m.product_id = p.id
+GROUP BY p.id, p.stock
+HAVING p.stock <> coalesce(sum(m.quantity), 0);
+```
 
 ## Data architecture
 
@@ -266,7 +329,7 @@ SELECT * FROM product_events WHERE visitor_id = 'visitor-00001';   -- fails by d
 ## Roadmap
 
 - [x] **1. PostgreSQL schema:** 17 tables, Flyway migrations, reproducible seed
-- [ ] **2. ACID in practice:** last-unit race condition, atomic order placement, rollback on failure
+- [x] **2. ACID in practice:** atomic order placement, last-unit race condition, rollback on failure, order life cycle, triggers and ERP roles
 - [ ] **3. Indexes:** load test with many orders, `EXPLAIN ANALYZE` before and after
 - [x] **4. Images:** blob storage, with `product_images` pointing to real files
 - [x] **5. Redis:** cart with expiration and persistence (session keys are defined, the API will use them)
@@ -298,5 +361,8 @@ SELECT * FROM product_events WHERE visitor_id = 'visitor-00001';   -- fails by d
     ├── V1__initial_schema.sql
     ├── V2__add_stock_and_erp_tables.sql
     ├── V3__seed_data.sql
-    └── V4__seed_product_images.sql
+    ├── V4__seed_product_images.sql
+    ├── V5__place_order.sql
+    ├── V6__order_and_stock_functions.sql
+    └── V7__seed_rbac.sql
 ```
